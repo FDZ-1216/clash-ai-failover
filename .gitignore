@@ -1,0 +1,13 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Local backups & logs
+*.bak*
+*.log
+clash-verge.yaml
+profiles.yaml
+verge.yaml
