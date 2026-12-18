@@ -2,6 +2,7 @@
 // Project: clash-ai-failover
 // Dynamically builds full-coverage automatic failover pools for OpenAI / Codex,
 // Gemini / AI Studio, Antigravity, and Trae across any Clash subscription,
+// with a programmable select wrapper for Antigravity anti-region-block switching,
 // while preserving domestic direct routing (QQ, WeChat, China apps) and normal browser access.
 
 var USER_CONFIG = {
@@ -19,7 +20,8 @@ var USER_CONFIG = {
     openai: "OpenAI 自动备用",
     trae: "Trae 自动备用",
     gemini: "Gemini 自动备用",
-    antigravity: "Antigravity 自动备用"
+    antigravity: "Antigravity 自动备用",
+    antigravitySelect: "Antigravity 节点"
   },
 
   // Add your own extra domains here (exact DOMAIN or DOMAIN-SUFFIX rules)
@@ -42,6 +44,7 @@ function main(config, profileName) {
     var TRAE_GROUP_NAME = USER_CONFIG.groups.trae;
     var GEMINI_GROUP_NAME = USER_CONFIG.groups.gemini;
     var ANTIGRAVITY_GROUP_NAME = USER_CONFIG.groups.antigravity;
+    var ANTIGRAVITY_SELECT_NAME = USER_CONFIG.groups.antigravitySelect;
 
     // Filter patterns: exclude subscription info nodes, download/low-multiplier nodes, and AI-restricted regions
     var INFO_RE = /剩余|到期|官网|流量|重置|套餐|失联|公告|群|频道|邀请|返利|expire|traffic|reset/i;
@@ -135,7 +138,12 @@ function main(config, profileName) {
       config["proxy-groups"] = [];
     }
 
-    var managedNames = [GROUP_NAME, GEMINI_GROUP_NAME, ANTIGRAVITY_GROUP_NAME];
+    var managedNames = [
+      GROUP_NAME,
+      GEMINI_GROUP_NAME,
+      ANTIGRAVITY_GROUP_NAME,
+      ANTIGRAVITY_SELECT_NAME
+    ];
     if (USER_CONFIG.enableTrae) {
       managedNames.push(TRAE_GROUP_NAME);
     }
@@ -186,24 +194,26 @@ function main(config, profileName) {
     }
 
     // --- Pool 2: Gemini / Antigravity ---
-    // Priority: JP (AWS -> Premium) -> US (Sanwang -> Premium) -> SG (AWS -> Premium)
-    //           -> US Other -> JP Other -> SG Other -> Other Supported Regions -> Remaining Clean -> Regional Groups
+    // Prioritize JP AWS and SG AWS first to avoid Google "User location is not supported"
+    // on certain US/shared-IP routes.
+    // Priority: JP AWS -> SG AWS -> JP Premium -> SG Premium -> US Premium -> US Sanwang
+    //           -> JP Other -> SG Other -> US Other -> Other Supported Regions -> Remaining Clean -> Regional Groups
     var googlePool = [];
     appendAllTo(googlePool, jpAws);
-    appendAllTo(googlePool, jpPremium);
-    appendAllTo(googlePool, usSanwang);
-    appendAllTo(googlePool, usPremium);
     appendAllTo(googlePool, sgAws);
+    appendAllTo(googlePool, jpPremium);
     appendAllTo(googlePool, sgPremium);
-    appendAllTo(googlePool, usOther);
+    appendAllTo(googlePool, usPremium);
+    appendAllTo(googlePool, usSanwang);
     appendAllTo(googlePool, jpOther);
     appendAllTo(googlePool, sgOther);
+    appendAllTo(googlePool, usOther);
     appendAllTo(googlePool, otherSupported);
     appendAllTo(googlePool, remainingClean);
     appendMatchingRegionalGroups(googlePool, [
       /日本节点|🇯🇵/,
-      /美国节点|🇺🇸/,
-      /狮城节点|新加坡节点|🇸🇬/
+      /狮城节点|新加坡节点|🇸🇬/,
+      /美国节点|🇺🇸/
     ]);
     if (googlePool.length === 0) {
       googlePool = openaiPool.slice();
@@ -231,11 +241,20 @@ function main(config, profileName) {
       proxies: openaiPool.slice()
     };
 
+    // Select wrapper for Antigravity so external scripts / users can switch nodes on region blocks
+    // while defaulting to the automatic fallback pool.
+    var antigravitySelectGroup = {
+      name: ANTIGRAVITY_SELECT_NAME,
+      type: "select",
+      proxies: [ANTIGRAVITY_GROUP_NAME].concat(googlePool)
+    };
+
+    // Use gemini.google.com/app (HTTP 200) instead of a 404 endpoint so region-blocked/CN-attributed IPs fail health checks
     var antigravityGroup = {
       name: ANTIGRAVITY_GROUP_NAME,
       type: "fallback",
-      url: "https://daily-cloudcode-pa.googleapis.com/",
-      "expected-status": "404",
+      url: "https://gemini.google.com/app",
+      "expected-status": "200",
       interval: USER_CONFIG.interval,
       timeout: USER_CONFIG.timeout,
       lazy: USER_CONFIG.lazy,
@@ -263,6 +282,7 @@ function main(config, profileName) {
     }
     filteredGroups.unshift(geminiGroup);
     filteredGroups.unshift(antigravityGroup);
+    filteredGroups.unshift(antigravitySelectGroup);
     if (USER_CONFIG.enableTrae) {
       filteredGroups.unshift(traeGroup);
     }
@@ -270,7 +290,7 @@ function main(config, profileName) {
 
     // Expose managed failover groups at the top of common AI selector groups if present
     var AI_SELECTOR_RE = /^(🤖\s*AI.*|AI|OpenAI|ChatGPT)$/i;
-    var aiExpose = [ANTIGRAVITY_GROUP_NAME, GEMINI_GROUP_NAME];
+    var aiExpose = [ANTIGRAVITY_SELECT_NAME, ANTIGRAVITY_GROUP_NAME, GEMINI_GROUP_NAME];
     if (USER_CONFIG.enableTrae) {
       aiExpose.push(TRAE_GROUP_NAME);
     }
@@ -338,16 +358,16 @@ function main(config, profileName) {
       ]);
     }
 
-    // Antigravity
+    // Antigravity (routed through programmable select wrapper)
     managedRules = managedRules.concat([
-      "DOMAIN,daily-cloudcode-pa.googleapis.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,cloudcode-pa.googleapis.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,autopush-cloudcode-pa.googleapis.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,jetski-webchannel.googleapis.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,aicode.googleapis.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,accounts.google.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,oauth2.googleapis.com," + ANTIGRAVITY_GROUP_NAME,
-      "DOMAIN,www.googleapis.com," + ANTIGRAVITY_GROUP_NAME
+      "DOMAIN-KEYWORD,cloudcode-pa," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,generativelanguage.googleapis.com," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,cloudaicompanion.googleapis.com," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,jetski-webchannel.googleapis.com," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,aicode.googleapis.com," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,accounts.google.com," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,oauth2.googleapis.com," + ANTIGRAVITY_SELECT_NAME,
+      "DOMAIN,www.googleapis.com," + ANTIGRAVITY_SELECT_NAME
     ]);
 
     // Gemini & AI Studio / NotebookLM
@@ -358,7 +378,6 @@ function main(config, profileName) {
       "DOMAIN,proactivebackend-pa.googleapis.com," + GEMINI_GROUP_NAME,
       "DOMAIN,geller-pa.googleapis.com," + GEMINI_GROUP_NAME,
       "DOMAIN,waa-pa.googleapis.com," + GEMINI_GROUP_NAME,
-      "DOMAIN,generativelanguage.googleapis.com," + GEMINI_GROUP_NAME,
       "DOMAIN,aistudio.google.com," + GEMINI_GROUP_NAME,
       "DOMAIN,ai.google.dev," + GEMINI_GROUP_NAME,
       "DOMAIN,bard.google.com," + GEMINI_GROUP_NAME,
@@ -384,7 +403,7 @@ function main(config, profileName) {
       if (USER_CONFIG.enableTrae) {
         appendCustomRules(USER_CONFIG.customDomains.trae, TRAE_GROUP_NAME);
       }
-      appendCustomRules(USER_CONFIG.customDomains.antigravity, ANTIGRAVITY_GROUP_NAME);
+      appendCustomRules(USER_CONFIG.customDomains.antigravity, ANTIGRAVITY_SELECT_NAME);
       appendCustomRules(USER_CONFIG.customDomains.gemini, GEMINI_GROUP_NAME);
     }
 

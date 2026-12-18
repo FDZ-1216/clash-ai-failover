@@ -43,7 +43,7 @@ function findGroup(cfg, name) {
   return cfg["proxy-groups"].find((g) => g.name === name);
 }
 
-// Test 1: Full failover pool generation, filtering, priority, and rules
+// Test 1: Full failover pool generation, filtering, priority, select wrapper, and rules
 (function testFullCoverageAndPriority() {
   const cfg = main(createMockConfig(), "test-profile");
 
@@ -51,16 +51,27 @@ function findGroup(cfg, name) {
   const trae = findGroup(cfg, "Trae 自动备用");
   const gemini = findGroup(cfg, "Gemini 自动备用");
   const antigravity = findGroup(cfg, "Antigravity 自动备用");
+  const antigravitySelect = findGroup(cfg, "Antigravity 节点");
 
   assert.ok(openai, "OpenAI 自动备用 group should exist");
   assert.ok(trae, "Trae 自动备用 group should exist");
   assert.ok(gemini, "Gemini 自动备用 group should exist");
   assert.ok(antigravity, "Antigravity 自动备用 group should exist");
+  assert.ok(antigravitySelect, "Antigravity 节点 select wrapper should exist");
 
   assert.strictEqual(openai.type, "fallback");
   assert.strictEqual(gemini.type, "fallback");
   assert.strictEqual(antigravity.type, "fallback");
   assert.strictEqual(trae.type, "fallback");
+  assert.strictEqual(antigravitySelect.type, "select");
+
+  // Antigravity fallback health check uses gemini.google.com/app (HTTP 200) to detect region blocks
+  assert.strictEqual(antigravity.url, "https://gemini.google.com/app");
+  assert.strictEqual(antigravity["expected-status"], "200");
+
+  // Antigravity select wrapper defaults to Antigravity 自动备用 followed by full googlePool
+  assert.strictEqual(antigravitySelect.proxies[0], "Antigravity 自动备用");
+  assert.strictEqual(antigravitySelect.proxies.length, 16);
 
   // Excluded nodes must NOT appear in any failover pool
   const excluded = [
@@ -74,29 +85,41 @@ function findGroup(cfg, name) {
   for (const name of excluded) {
     assert.strictEqual(openai.proxies.indexOf(name), -1, `OpenAI pool should exclude ${name}`);
     assert.strictEqual(gemini.proxies.indexOf(name), -1, `Gemini pool should exclude ${name}`);
+    assert.strictEqual(antigravitySelect.proxies.indexOf(name), -1, `Antigravity select should exclude ${name}`);
   }
 
   // All 12 clean nodes + 3 regional fallback groups = 15 items
   assert.strictEqual(openai.proxies.length, 15, "OpenAI pool should contain all 12 clean nodes + 3 regional groups");
   assert.strictEqual(gemini.proxies.length, 15, "Gemini pool should contain all 12 clean nodes + 3 regional groups");
 
-  // Priority check: OpenAI prefers US Sanwang first; Gemini/Antigravity prefers JP AWS first
+  // Priority check:
+  // OpenAI prefers US Sanwang first;
+  // Gemini/Antigravity prefers JP AWS -> SG AWS -> JP Premium -> SG Premium -> US Premium -> US Sanwang
   assert.strictEqual(openai.proxies[0], "🇺🇸美国 01 | 三网推荐");
   assert.strictEqual(gemini.proxies[0], "🇯🇵AWS日本 01 | 电信移动联通推荐");
+  assert.strictEqual(gemini.proxies[1], "🇸🇬AWS新加坡 01");
+  assert.strictEqual(gemini.proxies[2], "🇯🇵日本 02 | 专线");
+  assert.strictEqual(gemini.proxies[3], "🇸🇬狮城 02 | 原生");
+  assert.strictEqual(gemini.proxies[4], "🇺🇸圣何塞 02 | IEPL专线");
+  assert.strictEqual(gemini.proxies[5], "🇺🇸美国 01 | 三网推荐");
   assert.strictEqual(antigravity.proxies[0], "🇯🇵AWS日本 01 | 电信移动联通推荐");
+  assert.strictEqual(antigravity.proxies[1], "🇸🇬AWS新加坡 01");
 
-  // AI selector group exposes managed failover groups
+  // AI selector group exposes managed failover groups and Antigravity select wrapper
   const aiSelector = findGroup(cfg, "🤖AI网站");
   assert.ok(aiSelector.proxies.includes("OpenAI 自动备用"));
   assert.ok(aiSelector.proxies.includes("Gemini 自动备用"));
   assert.ok(aiSelector.proxies.includes("Antigravity 自动备用"));
+  assert.ok(aiSelector.proxies.includes("Antigravity 节点"));
   assert.ok(aiSelector.proxies.includes("Trae 自动备用"));
 
   // Domestic protection rules & AI routing rules are prepended before existing rules
   assert.ok(cfg.rules.includes("DOMAIN-SUFFIX,qq.com,DIRECT"));
   assert.ok(cfg.rules.includes("DOMAIN-SUFFIX,weixin.qq.com,DIRECT"));
   assert.ok(cfg.rules.includes("DOMAIN-SUFFIX,chatgpt.com,OpenAI 自动备用"));
-  assert.ok(cfg.rules.includes("DOMAIN,daily-cloudcode-pa.googleapis.com,Antigravity 自动备用"));
+  assert.ok(cfg.rules.includes("DOMAIN-KEYWORD,cloudcode-pa,Antigravity 节点"));
+  assert.ok(cfg.rules.includes("DOMAIN,generativelanguage.googleapis.com,Antigravity 节点"));
+  assert.ok(cfg.rules.includes("DOMAIN,cloudaicompanion.googleapis.com,Antigravity 节点"));
   assert.ok(cfg.rules.includes("DOMAIN,geminiweb-pa.clients6.google.com,Gemini 自动备用"));
   assert.ok(cfg.rules.includes("DOMAIN-SUFFIX,trae.ai,Trae 自动备用"));
 
@@ -141,16 +164,20 @@ function findGroup(cfg, name) {
 // Test 4: Custom domains and toggle options
 (function testCustomConfig() {
   const prevTrae = USER_CONFIG.enableTrae;
-  const prevCustom = USER_CONFIG.customDomains.gemini.slice();
+  const prevCustomGemini = USER_CONFIG.customDomains.gemini.slice();
+  const prevCustomAg = USER_CONFIG.customDomains.antigravity.slice();
   try {
     USER_CONFIG.enableTrae = false;
     USER_CONFIG.customDomains.gemini = ["DOMAIN,my-custom-mcp.example.com"];
+    USER_CONFIG.customDomains.antigravity = ["DOMAIN,custom-ag.example.com"];
     const cfg = main(createMockConfig(), "custom-profile");
     assert.strictEqual(findGroup(cfg, "Trae 自动备用"), undefined, "Trae group should be omitted when disabled");
     assert.ok(cfg.rules.includes("DOMAIN,my-custom-mcp.example.com,Gemini 自动备用"));
+    assert.ok(cfg.rules.includes("DOMAIN,custom-ag.example.com,Antigravity 节点"));
   } finally {
     USER_CONFIG.enableTrae = prevTrae;
-    USER_CONFIG.customDomains.gemini = prevCustom;
+    USER_CONFIG.customDomains.gemini = prevCustomGemini;
+    USER_CONFIG.customDomains.antigravity = prevCustomAg;
   }
 
   console.log("[PASS] testCustomConfig");

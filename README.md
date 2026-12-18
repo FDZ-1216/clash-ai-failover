@@ -1,19 +1,23 @@
 # clash-ai-failover
 
-面向 **Clash Verge Rev / Mihomo** 的全局扩展脚本（Global Extended Script）：自动为 **Gemini / AI Studio**、**Antigravity**、**OpenAI / Codex / ChatGPT** 以及 **Trae** 构建**全量动态故障转移（Failover）节点池**与高优先级防漏分流规则，同时保持 **QQ、微信等国内软件直连**与**浏览器正常上网**不受影响。
+面向 **Clash Verge Rev / Mihomo** 的全局扩展脚本（Global Extended Script）与 Windows 防“送中”自动守护工具集：自动为 **Gemini / AI Studio**、**Antigravity**、**OpenAI / Codex / ChatGPT** 以及 **Trae** 构建**全量动态故障转移（Failover）节点池**与高优先级防漏分流规则，支持 **Antigravity 地区拦截自动切节点 + 断旧长连接**，同时保持 **QQ、微信等国内软件直连**与**浏览器正常上网**不受影响。
 
 ## 为什么需要这个项目？
 
 日常使用 AI 工具时，Clash 默认订阅经常遇到以下问题：
 1. **单节点失效导致 AI 全面断连**：手动固定的节点一旦超时或被风控，Gemini、Antigravity、Codex 直接报错。
 2. **备用节点过少且硬编码**：订阅更新或换机场后，写死的节点名失效，只能反复手动改配置。
-3. **后端域名分流分裂**：例如只分流了 `gemini.google.com`，却漏了 `geminiweb-pa.clients6.google.com`、`aistudio.google.com` 或 Antigravity 的 `daily-cloudcode-pa.googleapis.com`，导致多地区出口混用触发风控或加载失败。
-4. **全局代理误伤国内软件**：为救 AI 切到全局模式后，QQ、微信、国内网站变慢甚至断网。
+3. **节点“被送中”（`Detected location: CN` / `User location is not supported`）**：节点本身没断网，普通状态码健康检查无法发现它被 Google 判定为受限地区，且已建立的长连接不会自动断开。
+4. **后端域名分流分裂**：例如只分流了 `gemini.google.com`，却漏了 `geminiweb-pa.clients6.google.com`、`aistudio.google.com` 或 Antigravity 的 `cloudcode-pa` / `cloudaicompanion.googleapis.com`，导致多地区出口混用触发风控。
+5. **全局代理误伤国内软件**：为救 AI 切到全局模式后，QQ、微信、国内网站变慢甚至断网。
 
 **`clash-ai-failover` 的解法**：
 - **零硬编码、适配任意订阅**：每次订阅更新或切换机场时自动扫描全部节点，动态重建备用池。
 - **全量可用节点兜底**：自动过滤信息节点、下载/低倍率节点，以及香港/澳门/中国/俄罗斯等 AI 受限地区，将其余**全部可用节点 + 订阅自带区域组**按优先级排入 `fallback` 故障转移池。
-- **独立健康检查与自动切换**：每 `120s` 针对各自真实端点自动巡检（超时 `3.5s` 自动切换下一个健康节点），无需手动干预。
+- **防“送中”优化**：
+  - `Gemini / Antigravity` 节点池优先使用 **日本 AWS → 新加坡 AWS → 日本/新加坡推荐 → 美国**，避开容易触发 Google 地区拦截的路线；
+  - `Antigravity 自动备用` 改用 `https://gemini.google.com/app`（期望 `200`）做真实可用性巡检，而非仅看 404 端点；
+  - 外层包裹可编程切换的 `select` 策略组 **`Antigravity 节点`**，配合 Windows 一键切换脚本和后台静默守护脚本（实时盯 `language_server.log`），一旦触发地区拦截**自动切到下一个节点并仅断开 Google/Antigravity 旧长连接**。
 - **保护国内软件与日常浏览**：内置 QQ / 微信等国内常用通信域名 `DIRECT` 保护，其余所有流量原样交回订阅规则处理，国内软件和浏览器上网零干扰。
 
 ## 工作原理
@@ -23,25 +27,27 @@ flowchart LR
     A[任意 Clash 订阅节点] --> B[过滤信息/下载/受限地区节点]
     B --> C{按地区与线路质量分级}
     C -->|US优先 → JP → SG → 其他| D[OpenAI 自动备用 / Trae 自动备用]
-    C -->|JP AWS优先 → US → SG → 其他| E[Gemini 自动备用 / Antigravity 自动备用]
-    D --> F[每120s端点巡检 · 故障自动切换]
-    E --> F
+    C -->|JP AWS → SG AWS → JP/SG推荐 → US| E[Gemini 自动备用 / Antigravity 自动备用]
+    E --> F[Antigravity 节点 select 包装组]
+    W[Windows 防送中自动守护] -->|检测到地区拦截| F
+    W -->|仅断开 Google/Antigravity 旧长连接| F
     G[QQ / 微信 / 国内应用] --> H[DIRECT 直连]
     I[普通网页浏览] --> J[保留原订阅规则]
 ```
 
 ## 内置策略组与健康检查端点
 
-| 策略组 | 覆盖服务 | 健康检查 URL | 期望状态码 | 节点优先级 |
-| :--- | :--- | :--- | :--- | :--- |
-| `OpenAI 自动备用` | OpenAI / Codex / ChatGPT / Sora | `https://chatgpt.com/api/auth/session` | `200` | 美国(三网/推荐/其他) → 日本(AWS/推荐) → 新加坡(AWS/推荐) → 其他支持地区 → 区域兜底组 |
-| `Gemini 自动备用` | Gemini / AI Studio / NotebookLM | `https://gemini.google.com/app` | `200` | 日本(AWS/推荐) → 美国(三网/推荐) → 新加坡(AWS/推荐) → 其他支持地区 → 区域兜底组 |
-| `Antigravity 自动备用` | Antigravity (`cloudcode-pa` / Google Auth) | `https://daily-cloudcode-pa.googleapis.com/` | `404` | 同 Gemini 池 |
-| `Trae 自动备用` | Trae / MarsCode（可关闭） | `https://www.trae.ai` | `200/301/302/307/308` | 同 OpenAI 池 |
+| 策略组 | 类型 | 覆盖服务 | 健康检查 URL | 期望状态码 | 节点优先级 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `OpenAI 自动备用` | `fallback` | OpenAI / Codex / ChatGPT / Sora | `https://chatgpt.com/api/auth/session` | `200` | 美国(三网/推荐/其他) → 日本(AWS/推荐) → 新加坡(AWS/推荐) → 其他支持地区 → 区域兜底组 |
+| `Gemini 自动备用` | `fallback` | Gemini / AI Studio / NotebookLM | `https://gemini.google.com/app` | `200` | 日本 AWS → 新加坡 AWS → 日本/新加坡推荐 → 美国推荐/三网 → 其他支持地区 → 区域兜底组 |
+| `Antigravity 自动备用` | `fallback` | Antigravity 自动故障转移底座 | `https://gemini.google.com/app` | `200` | 同 Gemini 池 |
+| `Antigravity 节点` | `select` | Antigravity 实际分流入口（默认选中 `Antigravity 自动备用`，支持脚本切节点） | — | — | `Antigravity 自动备用` + 全部 Google 池节点 |
+| `Trae 自动备用` | `fallback` | Trae / MarsCode（可关闭） | `https://www.trae.ai` | `200/301/302/307/308` | 同 OpenAI 池 |
 
 ## 快速开始
 
-### 方式一：一键安装脚本（推荐）
+### 1. 安装核心 Clash 全局扩展脚本
 
 **Windows (PowerShell)**：
 ```powershell
@@ -55,12 +61,33 @@ chmod +x ./scripts/install-clash-verge.sh
 ./scripts/install-clash-verge.sh
 ```
 
-### 方式二：在 Clash Verge Rev 中手动粘贴
-
+**手动粘贴方式**：
 1. 打开 **Clash Verge Rev** → 左侧进入 **订阅（Profiles）**。
 2. 右键点击顶部的 **全局扩展脚本（Global Extended Script）** → **编辑文件**。
-3. 将本项目中的 [`clash-ai-failover.js`](./clash-ai-failover.js) 全部内容复制粘贴进去并保存。
-4. 刷新或重新点击你当前使用的订阅，使脚本重新编译生效。
+3. 将 [`clash-ai-failover.js`](./clash-ai-failover.js) 全部内容复制粘贴进去并保存。
+4. 刷新或重新点击当前订阅使其生效。
+
+### 2. （可选，Windows）启用 Antigravity 防“送中”一键切换与后台自动守护
+
+以下脚本通过 Clash Verge Rev 自带的本地命名管道（`\\.\pipe\verge-mihomo-*`）直接通信，**无需额外开放外部控制端口**：
+
+- **查看当前 Antigravity 实际出口节点**：
+  ```powershell
+  .\scripts\switch-antigravity-node.ps1 -Status
+  ```
+- **手动一键切换到下一个节点（并仅断开 Google / Antigravity 旧长连接）**：
+  ```powershell
+  .\scripts\switch-antigravity-node.ps1
+  ```
+- **切回自动故障转移模式（`Antigravity 自动备用`）**：
+  ```powershell
+  .\scripts\switch-antigravity-node.ps1 -ResetAuto
+  ```
+- **一键创建桌面快捷方式 + 开机后台静默自动守护**：
+  ```powershell
+  .\scripts\install-autostart.ps1 -StartNow
+  ```
+  *(支持 `-DryRun` 预览，或 `-Uninstall` 一键移除快捷方式；后台守护会自动监控 `%APPDATA%\Antigravity\logs\language_server.log`，出现 `User location is not supported` / `LOCATION_NOT_ELIGIBLE` 时自动切换节点并断开旧长连接，带单实例防重锁和 15 秒冷却)*
 
 ### 推荐的 Clash Verge 基础设置
 
@@ -105,7 +132,7 @@ var USER_CONFIG = {
 
 ## 运行单元测试
 
-项目自带零依赖的 Node.js 测试套件，用于验证节点过滤、优先级排序、幂等性（重复执行不重复插入）和自定义选项：
+项目自带零依赖的 Node.js 测试套件，用于验证节点过滤、优先级排序、`Antigravity 节点` 包装组、幂等性和自定义选项：
 
 ```bash
 node tests/test-script.js
@@ -115,21 +142,25 @@ node tests/test-script.js
 
 ```text
 clash-ai-failover/
-├── clash-ai-failover.js            # 核心 Clash Verge Rev / Mihomo 全局扩展脚本
+├── clash-ai-failover.js               # 核心 Clash Verge Rev / Mihomo 全局扩展脚本
 ├── scripts/
-│   ├── install-clash-verge.ps1     # Windows 一键安装与自动备份脚本
-│   ├── install-clash-verge.sh      # macOS / Linux 一键安装脚本
-│   └── verify-connectivity.ps1     # Windows 一键连通性验收脚本
+│   ├── install-clash-verge.ps1        # Windows 一键安装与自动备份脚本
+│   ├── install-clash-verge.sh         # macOS / Linux 一键安装脚本
+│   ├── switch-antigravity-node.ps1    # Windows 一键切换 Antigravity 节点并断旧连接
+│   ├── auto-fix-antigravity.ps1       # Windows 防“送中”日志监控自动守护脚本
+│   ├── start-auto-fix-hidden.vbs      # Windows 后台静默启动守护封装
+│   ├── install-autostart.ps1          # 一键创建桌面切换快捷方式与开机自启守护
+│   └── verify-connectivity.ps1        # Windows 一键连通性验收脚本
 ├── tests/
-│   └── test-script.js              # 零依赖 Node.js 单元测试
+│   └── test-script.js                 # 零依赖 Node.js 单元测试
 ├── .gitignore
-├── LICENSE                         # MIT License
+├── LICENSE                            # MIT License
 └── README.md
 ```
 
 ## 免责声明
 
-本项目仅提供 Clash Verge Rev / Mihomo 的规则分流与节点故障转移脚本，**不包含任何代理节点、订阅链接或个人配置**。请遵守当地法律法规使用网络工具。
+本项目仅提供 Clash Verge Rev / Mihomo 的规则分流、节点故障转移与本地节点切换脚本，**不包含任何代理节点、订阅链接或个人配置**。请遵守当地法律法规使用网络工具。
 
 ## License
 

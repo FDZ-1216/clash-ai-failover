@@ -8,6 +8,8 @@ Thumbs.db
 # Local backups & logs
 *.bak*
 *.log
+auto-fix.log
+auto_fix.log
 clash-verge.yaml
 profiles.yaml
 verge.yaml
